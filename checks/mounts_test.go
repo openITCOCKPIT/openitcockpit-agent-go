@@ -5,6 +5,7 @@ package checks
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -93,6 +94,75 @@ func TestUnescapeMountField(t *testing.T) {
 	} {
 		if result := unescapeMountField(input); result != expected {
 			t.Errorf("unescapeMountField(%q) = %q, expected %q", input, result, expected)
+		}
+	}
+}
+
+// A mountpoint of the fstab can be a symlink (or below a symlinked directory).
+// The kernel stores the real path in /proc/mounts, so such an entry must not be
+// reported as not mounted.
+func TestCheckMountsSymlinkedMountpoint(t *testing.T) {
+	dir := t.TempDir()
+	realHome := filepath.Join(dir, "home")
+	aliasHome := filepath.Join(dir, "users")
+	if err := os.MkdirAll(filepath.Join(realHome, "share"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realHome, aliasHome); err != nil {
+		t.Fatal(err)
+	}
+
+	fstab := filepath.Join(dir, "fstab")
+	content := fmt.Sprintf("//fileserver/share %s/share cifs credentials=/root/.smb 0 0\n", aliasHome)
+	if err := os.WriteFile(fstab, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	check := &CheckMounts{
+		fstab: fstab,
+		mountpoints: func(ctx context.Context) ([]string, error) {
+			// /users is a symlink to /home, so the kernel reports the mount below /home
+			return []string{"/", filepath.Join(realHome, "share")}, nil
+		},
+	}
+	r, err := check.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := r.(*resultMounts)
+	if result.Expected != 1 {
+		t.Fatalf("expected 1 entry, got %+v", result)
+	}
+	if len(result.Missing) != 0 {
+		t.Fatalf("a mountpoint below a symlinked directory is expected to be mounted: %+v", result.Missing[0])
+	}
+}
+
+func TestCanonicalMountpoint(t *testing.T) {
+	dir := t.TempDir()
+	realHome := filepath.Join(dir, "home")
+	aliasHome := filepath.Join(dir, "users")
+	if err := os.MkdirAll(realHome, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realHome, aliasHome); err != nil {
+		t.Fatal(err)
+	}
+	// Dangling symlink, like a mountpoint which does not exist before it gets mounted
+	dangling := filepath.Join(dir, "dangling")
+	if err := os.Symlink(filepath.Join(realHome, "nas"), dangling); err != nil {
+		t.Fatal(err)
+	}
+
+	for path, expected := range map[string]string{
+		filepath.Join(aliasHome, "share"):  filepath.Join(realHome, "share"),
+		filepath.Join(aliasHome, "a", "b"): filepath.Join(realHome, "a", "b"),
+		dangling:                           filepath.Join(realHome, "nas"),
+		filepath.Join(dir, "plain"):        filepath.Join(dir, "plain"),
+		"/":                                "/",
+	} {
+		if result := canonicalMountpoint(path); result != expected {
+			t.Errorf("canonicalMountpoint(%q) = %q, expected %q", path, result, expected)
 		}
 	}
 }

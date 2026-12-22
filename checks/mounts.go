@@ -73,9 +73,14 @@ func (c *CheckMounts) Run(ctx context.Context) (interface{}, error) {
 	result := &resultMounts{Fstab: path, Missing: []*resultFstabEntry{}}
 	for _, entry := range parseMountTable(data) {
 		result.Expected++
-		if !isMounted[entry.Mountpoint] {
-			result.Missing = append(result.Missing, entry)
+		if isMounted[entry.Mountpoint] {
+			continue
 		}
+		// The mountpoint of the fstab can be a symlink, while the kernel stores the real path
+		if isMounted[canonicalMountpoint(entry.Mountpoint)] {
+			continue
+		}
+		result.Missing = append(result.Missing, entry)
 	}
 	return result, nil
 }
@@ -151,4 +156,36 @@ func unescapeMountField(value string) string {
 		builder.WriteByte(value[i])
 	}
 	return builder.String()
+}
+
+// canonicalMountpoint returns the path of a mountpoint with all symlinks resolved.
+// The kernel stores the real path of a mountpoint in /proc/mounts. If the fstab
+// uses a symlink as mountpoint (e.g. /users/share -> /home/share), the entry
+// would otherwise be reported as not mounted.
+func canonicalMountpoint(path string) string {
+	return resolveMountpoint(filepath.Clean(path), 0)
+}
+
+// resolveMountpoint resolves symlinks of path, also if the path or parts of it
+// do not exist (yet), e.g. a mountpoint which is currently not mounted.
+func resolveMountpoint(path string, depth int) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if depth >= 40 {
+		// Symlink loop, keep the path as it is
+		return path
+	}
+	// Dangling symlink, follow the target even if it does not exist
+	if target, err := os.Readlink(path); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		return resolveMountpoint(filepath.Clean(target), depth+1)
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolveMountpoint(parent, depth), filepath.Base(path))
 }
